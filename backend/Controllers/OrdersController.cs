@@ -9,8 +9,8 @@ namespace SimpleOnlineShop.Api.Controllers;
 [Route("api/[controller]")]
 public class OrdersController(AppDbContext db) : ControllerBase
 {
-    [HttpGet("{id:int}")]
-    public async Task<IActionResult> GetOrderById(int id, CancellationToken ct)
+    [HttpGet("{id:guid}")]
+    public async Task<IActionResult> GetOrderById(Guid id, CancellationToken ct)
     {
         var order = await db.Orders
             .AsNoTracking()
@@ -85,6 +85,7 @@ public class OrdersController(AppDbContext db) : ControllerBase
 
         if (products.Count != productIds.Count)
         {
+            await transaction.RollbackAsync(ct);
             var foundIds = products.Select(p => p.Id).ToHashSet();
             var missingIds = productIds.Where(id => !foundIds.Contains(id));
             return BadRequest($"Product(s) not found: {string.Join(", ", missingIds)}");
@@ -163,6 +164,6 @@ public sealed record CreateOrderRequest(
 );
 
 public sealed record CreateOrderItemRequest(
-    int ProductId,
+    Guid ProductId,
     int Quantity
 );
