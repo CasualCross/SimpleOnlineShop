@@ -37,6 +37,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             entity.HasIndex(u => u.GoogleSubjectId).IsUnique().HasFilter("\"GoogleSubjectId\" IS NOT NULL");
             entity.Property(u => u.Email).HasMaxLength(255).IsRequired();
             entity.Property(u => u.DisplayName).HasMaxLength(100).IsRequired();
+            entity.Property(u => u.PasswordHash).HasMaxLength(500);
             entity.Property(u => u.WalletAddress).HasMaxLength(42);
             entity.Property(u => u.Role).HasMaxLength(20).IsRequired();
         });
