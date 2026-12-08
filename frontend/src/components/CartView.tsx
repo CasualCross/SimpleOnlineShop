@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type FormEvent } from "react";
 import type { CartItem, CreateOrderPayload, Product } from "../types/shop";
 
 interface CartViewProps {
@@ -7,7 +7,7 @@ interface CartViewProps {
   onOpenDetails: (product: Product) => void;
   onUpdateQuantity: (productId: string, nextQuantity: number) => void;
   onRemoveItem: (productId: string) => void;
-  onCompleteSimulatedOrder: (payload: CreateOrderPayload) => void;
+  onPlaceOrder: (payload: CreateOrderPayload) => Promise<void>;
 }
 
 export function CartView({
@@ -16,10 +16,11 @@ export function CartView({
   onOpenDetails,
   onUpdateQuantity,
   onRemoveItem,
-  onCompleteSimulatedOrder,
+  onPlaceOrder,
 }: CartViewProps) {
   const [shippingAddress, setShippingAddress] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   const totalCount = items.reduce((sum, item) => sum + item.quantity, 0);
   const totalUsd = items.reduce(
@@ -27,7 +28,7 @@ export function CartView({
     0
   );
 
-  const handleBuySubmit = (e: React.FormEvent) => {
+  const handleBuySubmit = async (e: FormEvent) => {
     e.preventDefault();
 
     if (items.length === 0) {
@@ -37,20 +38,29 @@ export function CartView({
 
     const trimmedAddress = shippingAddress.trim();
     if (!trimmedAddress) {
-      setFormError("Please enter a shipping address before buying.");
+      setFormError("Please enter a shipping address before placing your order.");
       return;
     }
 
     setFormError(null);
-    onCompleteSimulatedOrder({
-      shippingAddress: trimmedAddress,
-      paymentMethod: "Simulated",
-      items: items.map((item) => ({
-        productId: item.product.id,
-        quantity: item.quantity,
-      })),
-    });
-    setShippingAddress("");
+    setSubmitting(true);
+    try {
+      await onPlaceOrder({
+        shippingAddress: trimmedAddress,
+        paymentMethod: "Simulated",
+        items: items.map((item) => ({
+          productId: item.product.id,
+          quantity: item.quantity,
+        })),
+      });
+      setShippingAddress("");
+    } catch (err) {
+      setFormError(
+        err instanceof Error ? err.message : "Failed to place order."
+      );
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -65,7 +75,11 @@ export function CartView({
       {items.length === 0 ? (
         <div className="cart-empty-box">
           <p>Your cart is currently empty.</p>
-          <button type="button" className="btn btn-primary" onClick={onBackToCatalog}>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={onBackToCatalog}
+          >
             Browse Products
           </button>
         </div>
@@ -82,10 +96,13 @@ export function CartView({
                 />
 
                 <div className="cart-item-info">
-                  <span className="product-category">{product.categoryName}</span>
+                  <span className="product-category">
+                    {product.categoryName}
+                  </span>
                   <h3 className="cart-item-title">{product.title}</h3>
                   <p className="cart-item-unit-price">
-                    ${product.priceUsd.toFixed(2)} each · In stock: {product.stockQuantity}
+                    ${product.priceUsd.toFixed(2)} each · In stock:{" "}
+                    {product.stockQuantity}
                   </p>
                 </div>
 
@@ -143,8 +160,8 @@ export function CartView({
               <span>${totalUsd.toFixed(2)}</span>
             </div>
             <div className="checkout-summary-row">
-              <span>Payment Mode</span>
-              <span>Simulated Checkout</span>
+              <span>Payment</span>
+              <span>No payment required yet</span>
             </div>
             <div className="checkout-total-row">
               <span>Total</span>
@@ -161,13 +178,18 @@ export function CartView({
                 value={shippingAddress}
                 onChange={(e) => setShippingAddress(e.target.value)}
                 placeholder="Street, city, postal code..."
+                disabled={submitting}
               />
             </div>
 
             {formError && <p className="checkout-error">{formError}</p>}
 
-            <button type="submit" className="btn btn-primary checkout-buy-btn">
-              Buy Now (Simulated)
+            <button
+              type="submit"
+              className="btn btn-primary checkout-buy-btn"
+              disabled={submitting}
+            >
+              {submitting ? "Placing Order..." : "Place Order"}
             </button>
           </form>
         </div>

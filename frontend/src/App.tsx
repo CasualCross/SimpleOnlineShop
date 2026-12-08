@@ -1,32 +1,81 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import {
+  ApiError,
+  clearAuthSession,
+  fetchCurrentUser,
+  getAuthToken,
+  getStoredUser,
+  type AuthResponse,
+  type AuthUser,
+} from "./api/authApi";
+import {
+  createOrder,
+  deleteProduct,
+  fetchCategories,
+  fetchMyOrders,
+  fetchProducts,
+} from "./api/shopApi";
+import { AuthModal } from "./components/AuthModal";
 import { CartView } from "./components/CartView";
-import { MOCK_CATEGORIES, MOCK_PRODUCTS } from "./data/mockShop";
-import type { CartItem, CreateOrderPayload, Product } from "./types/shop";
+import { OrdersView } from "./components/OrdersView";
+import { ProductFormModal } from "./components/ProductFormModal";
+import { MOCK_CATEGORIES } from "./data/mockShop";
+import type {
+  CartItem,
+  Category,
+  CreateOrderPayload,
+  Order,
+  Product,
+} from "./types/shop";
 import "./styles/shop.css";
 
 const CART_STORAGE_KEY = "simple_online_shop_cart_v1";
 const PAGE_SIZE = 15;
 
-type ActiveView = "catalog" | "cart";
+type ActiveView = "catalog" | "cart" | "orders";
+
+type PendingAction =
+  | { type: "add"; product: Product }
+  | { type: "openCart" }
+  | { type: "openSell" }
+  | { type: "openOrders" }
+  | null;
 
 export default function App() {
   const [activeView, setActiveView] = useState<ActiveView>("catalog");
-  const [products, setProducts] = useState<Product[]>(MOCK_PRODUCTS);
+  const [categories, setCategories] = useState<Category[]>(MOCK_CATEGORIES);
+  const [products, setProducts] = useState<Product[]>([]);
+  const [totalPages, setTotalPages] = useState(1);
+  const [totalCount, setTotalCount] = useState(0);
+  const [productsLoading, setProductsLoading] = useState(true);
+  const [productsError, setProductsError] = useState<string | null>(null);
+  const [catalogVersion, setCatalogVersion] = useState(0);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedCategoryIds, setSelectedCategoryIds] = useState<number[]>([]);
   const [currentPage, setCurrentPage] = useState(1);
-  const [pageInput, setPageInput] = useState("1");
+  const [pageDraft, setPageDraft] = useState<string | null>(null);
 
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [activeGalleryUrl, setActiveGalleryUrl] = useState<string>("");
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  const [isLoggedIn, setIsLoggedIn] = useState(false);
+  const [isProductModalOpen, setIsProductModalOpen] = useState(false);
+  const [editingProduct, setEditingProduct] = useState<Product | null>(null);
+
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [ordersLoading, setOrdersLoading] = useState(false);
+  const [ordersError, setOrdersError] = useState<string | null>(null);
+
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(() =>
+    getStoredUser()
+  );
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
-  const [orderNotice, setOrderNotice] = useState<string | null>(null);
-  const [pendingAction, setPendingAction] = useState<
-    { type: "add"; product: Product } | { type: "openCart" } | null
-  >(null);
+  const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [pendingAction, setPendingAction] = useState<PendingAction>(null);
+
+  const isLoggedIn = currentUser !== null;
 
   const [cart, setCart] = useState<CartItem[]>(() => {
     try {
@@ -45,50 +94,137 @@ export default function App() {
     }
   }, [cart]);
 
+  const handleAuthExpired = useCallback(() => {
+    clearAuthSession();
+    setCurrentUser(null);
+    setOrders([]);
+    setAuthNotice("Your session expired. Please sign in again.");
+    setIsAuthModalOpen(true);
+  }, []);
+
+  // Validate stored JWT token on initial mount
+  useEffect(() => {
+    if (!getAuthToken()) return;
+
+    let cancelled = false;
+    fetchCurrentUser()
+      .then((user) => {
+        if (!cancelled) {
+          setCurrentUser(user);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled && err instanceof ApiError && err.status === 401) {
+          clearAuthSession();
+          setCurrentUser(null);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Load categories from backend
+  useEffect(() => {
+    let cancelled = false;
+    fetchCategories()
+      .then((list) => {
+        if (!cancelled && list.length > 0) {
+          setCategories(list);
+        }
+      })
+      .catch(() => {
+        // Keep fallback categories if backend is unreachable on initial paint
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Load products from backend with search, category filter, and pagination
+  useEffect(() => {
+    let cancelled = false;
+
+    const timer = window.setTimeout(async () => {
+      setProductsLoading(true);
+      setProductsError(null);
+
+      try {
+        const res = await fetchProducts({
+          search: searchQuery,
+          categoryIds: selectedCategoryIds,
+          page: currentPage,
+          pageSize: PAGE_SIZE,
+        });
+
+        if (cancelled) return;
+
+        setProducts(res.items);
+        setTotalCount(res.totalCount);
+        setTotalPages(Math.max(1, res.totalPages));
+
+        if (res.page > Math.max(1, res.totalPages)) {
+          setCurrentPage(Math.max(1, res.totalPages));
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setProductsError(
+            err instanceof Error ? err.message : "Failed to load products."
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setProductsLoading(false);
+        }
+      }
+    }, searchQuery ? 200 : 0);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [searchQuery, selectedCategoryIds, currentPage, catalogVersion]);
+
+  const loadOrders = useCallback(async () => {
+    setOrdersLoading(true);
+    setOrdersError(null);
+    try {
+      const list = await fetchMyOrders();
+      setOrders(list);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleAuthExpired();
+        return;
+      }
+      setOrdersError(
+        err instanceof Error ? err.message : "Failed to load orders."
+      );
+    } finally {
+      setOrdersLoading(false);
+    }
+  }, [handleAuthExpired]);
+
   const isAllSelected = selectedCategoryIds.length === 0;
-
-  const filteredProducts = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-
-    return products.filter((product) => {
-      const matchesCategory =
-        isAllSelected || selectedCategoryIds.includes(product.categoryId);
-
-      const matchesSearch =
-        q.length === 0 ||
-        product.title.toLowerCase().includes(q) ||
-        product.description.toLowerCase().includes(q);
-
-      return matchesCategory && matchesSearch;
-    });
-  }, [products, searchQuery, selectedCategoryIds, isAllSelected]);
-
-  const totalPages = Math.max(1, Math.ceil(filteredProducts.length / PAGE_SIZE));
+  const safePage = Math.min(Math.max(1, currentPage), totalPages);
 
   const goToPage = (targetPage: number) => {
     const clamped = Math.min(Math.max(1, targetPage), totalPages);
     setCurrentPage(clamped);
-    setPageInput(String(clamped));
+    setPageDraft(null);
   };
-
-  useEffect(() => {
-    const safePage = Math.min(Math.max(1, currentPage), totalPages);
-    if (safePage !== currentPage) {
-      setCurrentPage(safePage);
-    }
-    setPageInput(String(safePage));
-  }, [currentPage, totalPages]);
 
   const handleSearchChange = (value: string) => {
     setSearchQuery(value);
     setCurrentPage(1);
-    setPageInput("1");
+    setPageDraft(null);
   };
 
   const toggleAllCategories = () => {
     setSelectedCategoryIds([]);
     setCurrentPage(1);
-    setPageInput("1");
+    setPageDraft(null);
   };
 
   const toggleCategory = (categoryId: number) => {
@@ -98,22 +234,17 @@ export default function App() {
         : [...prev, categoryId]
     );
     setCurrentPage(1);
-    setPageInput("1");
+    setPageDraft(null);
   };
 
   const commitPageInput = () => {
-    const parsed = Number.parseInt(pageInput.trim(), 10);
-    if (Number.isNaN(parsed)) {
-      setPageInput(String(currentPage));
-      return;
+    if (pageDraft === null) return;
+    const parsed = Number.parseInt(pageDraft.trim(), 10);
+    setPageDraft(null);
+    if (!Number.isNaN(parsed)) {
+      goToPage(parsed);
     }
-    goToPage(parsed);
   };
-
-  const paginatedProducts = useMemo(() => {
-    const startIndex = (currentPage - 1) * PAGE_SIZE;
-    return filteredProducts.slice(startIndex, startIndex + PAGE_SIZE);
-  }, [filteredProducts, currentPage]);
 
   const openDetailView = (product: Product) => {
     setSelectedProduct(product);
@@ -127,7 +258,9 @@ export default function App() {
       if (existing) {
         const nextQty = Math.min(existing.quantity + 1, product.stockQuantity);
         return prev.map((item) =>
-          item.product.id === product.id ? { ...item, quantity: nextQty } : item
+          item.product.id === product.id
+            ? { ...item, product, quantity: nextQty }
+            : item
         );
       }
       if (product.stockQuantity < 1) return prev;
@@ -139,11 +272,12 @@ export default function App() {
     if (!isLoggedIn) {
       setPendingAction({ type: "add", product });
       setAuthNotice("Sign in to add items to your cart.");
+      setIsAuthModalOpen(true);
       return;
     }
 
     setAuthNotice(null);
-    setOrderNotice(null);
+    setStatusBanner(null);
     addItemToCartState(product);
   };
 
@@ -151,6 +285,7 @@ export default function App() {
     if (!isLoggedIn) {
       setPendingAction({ type: "openCart" });
       setAuthNotice("Sign in to view and manage your shopping cart.");
+      setIsAuthModalOpen(true);
       return;
     }
 
@@ -158,20 +293,62 @@ export default function App() {
     setActiveView("cart");
   };
 
-  const handleSimulatedLogin = () => {
-    setIsLoggedIn(true);
+  const handleOpenOrders = () => {
+    if (!isLoggedIn) {
+      setPendingAction({ type: "openOrders" });
+      setAuthNotice("Sign in to view your order history.");
+      setIsAuthModalOpen(true);
+      return;
+    }
+
+    setAuthNotice(null);
+    setActiveView("orders");
+    void loadOrders();
+  };
+
+  const handleOpenAddItem = () => {
+    if (!isLoggedIn) {
+      setPendingAction({ type: "openSell" });
+      setAuthNotice("Sign in to add your own item to the shop.");
+      setIsAuthModalOpen(true);
+      return;
+    }
+
+    setAuthNotice(null);
+    setEditingProduct(null);
+    setIsProductModalOpen(true);
+  };
+
+  const handleAuthSuccess = (auth: AuthResponse) => {
+    setCurrentUser({
+      userId: auth.userId,
+      displayName: auth.displayName,
+      email: auth.email,
+      role: auth.role,
+    });
     setAuthNotice(null);
 
-    if (pendingAction?.type === "add") {
-      addItemToCartState(pendingAction.product);
-    } else if (pendingAction?.type === "openCart") {
-      setActiveView("cart");
-    }
+    const action = pendingAction;
     setPendingAction(null);
+
+    if (action?.type === "add") {
+      addItemToCartState(action.product);
+    } else if (action?.type === "openCart") {
+      setActiveView("cart");
+    } else if (action?.type === "openSell") {
+      setEditingProduct(null);
+      setIsProductModalOpen(true);
+    } else if (action?.type === "openOrders") {
+      setActiveView("orders");
+      void loadOrders();
+    }
   };
 
   const handleSignOut = () => {
-    setIsLoggedIn(false);
+    clearAuthSession();
+    setCurrentUser(null);
+    setPendingAction(null);
+    setOrders([]);
     setActiveView("catalog");
   };
 
@@ -197,25 +374,59 @@ export default function App() {
     setCart((prev) => prev.filter((item) => item.product.id !== productId));
   };
 
-  const handleCompleteSimulatedOrder = (payload: CreateOrderPayload) => {
-    const qtyByProductId = new Map(
-      payload.items.map((item) => [item.productId, item.quantity])
-    );
+  const handlePlaceOrder = async (payload: CreateOrderPayload) => {
+    try {
+      const order = await createOrder(payload);
+      setCart([]);
+      setCatalogVersion((v) => v + 1);
+      setActiveView("orders");
+      setStatusBanner(
+        `Order #${order.id.slice(0, 8)} placed ($${order.totalUsd.toFixed(
+          2
+        )})! Shipping to: ${order.shippingAddress}.`
+      );
+      void loadOrders();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleAuthExpired();
+        throw new Error("Please sign in again to place your order.");
+      }
+      throw err;
+    }
+  };
 
-    setProducts((prev) =>
-      prev.map((product) => {
-        const bought = qtyByProductId.get(product.id) ?? 0;
-        return bought > 0
-          ? { ...product, stockQuantity: Math.max(0, product.stockQuantity - bought) }
-          : product;
-      })
-    );
+  const handleProductSaved = (saved: Product, mode: "create" | "edit") => {
+    setCatalogVersion((v) => v + 1);
+    if (mode === "edit") {
+      setSelectedProduct(saved);
+      setActiveGalleryUrl(saved.mainImageUrl);
+      setStatusBanner(`Updated "${saved.title}".`);
+    } else {
+      setCurrentPage(1);
+      setActiveView("catalog");
+      setStatusBanner(`Listed "${saved.title}" for $${saved.priceUsd.toFixed(2)}.`);
+    }
+  };
 
-    setCart([]);
-    setActiveView("catalog");
-    setOrderNotice(
-      `Simulated order placed! Shipping to: ${payload.shippingAddress}.`
-    );
+  const handleDeleteProduct = async (product: Product) => {
+    setDeletingId(product.id);
+    try {
+      await deleteProduct(product.id);
+      setSelectedProduct(null);
+      setCart((prev) => prev.filter((item) => item.product.id !== product.id));
+      setCatalogVersion((v) => v + 1);
+      setStatusBanner(`Removed "${product.title}" from the catalog.`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleAuthExpired();
+        return;
+      }
+      setProductsError(
+        err instanceof Error ? err.message : "Failed to delete product."
+      );
+    } finally {
+      setDeletingId(null);
+    }
   };
 
   const totalCartItems = cart.reduce((sum, item) => sum + item.quantity, 0);
@@ -231,13 +442,19 @@ export default function App() {
       ]
     : [];
 
+  const isOwnSelectedProduct =
+    selectedProduct !== null &&
+    currentUser !== null &&
+    selectedProduct.sellerId === currentUser.userId;
+
   return (
     <div className="shop-container">
       <header className="shop-header">
         <div>
           <h1 className="shop-title">Simple Online Shop</h1>
           <p className="shop-subtitle">
-            Browse freely — account required only to add to cart or post a product.
+            Browse freely — sign in to add items to your cart, place orders, or
+            sell your own items.
           </p>
         </div>
 
@@ -258,13 +475,33 @@ export default function App() {
             Cart: {totalCartItems} (${totalCartUsd.toFixed(2)})
           </button>
 
-          {isLoggedIn ? (
+          <button
+            type="button"
+            className={`btn ${activeView === "orders" ? "btn-active-tab" : ""}`}
+            onClick={handleOpenOrders}
+          >
+            Orders
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={handleOpenAddItem}
+          >
+            + Add Item
+          </button>
+
+          {currentUser ? (
             <button type="button" className="btn" onClick={handleSignOut}>
-              Signed in (Sign out)
+              {currentUser.displayName} (Sign out)
             </button>
           ) : (
-            <button type="button" className="btn btn-primary" onClick={handleSimulatedLogin}>
-              Sign in (Demo)
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setIsAuthModalOpen(true)}
+            >
+              Sign in
             </button>
           )}
         </div>
@@ -273,13 +510,17 @@ export default function App() {
       {!isLoggedIn && authNotice && (
         <div className="auth-banner">
           <span>{authNotice}</span>
-          <button type="button" className="btn btn-primary" onClick={handleSimulatedLogin}>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => setIsAuthModalOpen(true)}
+          >
             Sign in now
           </button>
         </div>
       )}
 
-      {orderNotice && <div className="success-banner">{orderNotice}</div>}
+      {statusBanner && <div className="success-banner">{statusBanner}</div>}
 
       {activeView === "catalog" ? (
         <>
@@ -302,7 +543,7 @@ export default function App() {
                 All
               </label>
 
-              {MOCK_CATEGORIES.map((category) => (
+              {categories.map((category) => (
                 <label key={category.id} className="category-option">
                   <input
                     type="checkbox"
@@ -315,11 +556,35 @@ export default function App() {
             </div>
           </section>
 
-          {paginatedProducts.length === 0 ? (
-            <p>No matching products found.</p>
+          {productsError ? (
+            <div className="cart-empty-box">
+              <p className="checkout-error">{productsError}</p>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setCatalogVersion((v) => v + 1)}
+              >
+                Retry
+              </button>
+            </div>
+          ) : productsLoading ? (
+            <div className="cart-empty-box">
+              <p>Loading products...</p>
+            </div>
+          ) : products.length === 0 ? (
+            <div className="cart-empty-box">
+              <p>No products found yet.</p>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={handleOpenAddItem}
+              >
+                + List the first item
+              </button>
+            </div>
           ) : (
             <div className="product-grid">
-              {paginatedProducts.map((product) => (
+              {products.map((product) => (
                 <article key={product.id} className="product-card">
                   <div
                     className="product-card-trigger"
@@ -331,10 +596,16 @@ export default function App() {
                       className="product-card-image"
                     />
                     <div className="product-card-body">
-                      <span className="product-category">{product.categoryName}</span>
+                      <span className="product-category">
+                        {product.categoryName}
+                      </span>
                       <h2 className="product-title">{product.title}</h2>
-                      <p className="product-price">${product.priceUsd.toFixed(2)}</p>
-                      <small className="product-stock">In stock: {product.stockQuantity}</small>
+                      <p className="product-price">
+                        ${product.priceUsd.toFixed(2)}
+                      </p>
+                      <small className="product-stock">
+                        In stock: {product.stockQuantity}
+                      </small>
                     </div>
                   </div>
 
@@ -345,7 +616,9 @@ export default function App() {
                       onClick={() => handleAddToCart(product)}
                       disabled={product.stockQuantity < 1}
                     >
-                      {product.stockQuantity < 1 ? "Out of Stock" : "Add to Cart"}
+                      {product.stockQuantity < 1
+                        ? "Out of Stock"
+                        : "Add to Cart"}
                     </button>
                     <button
                       type="button"
@@ -360,13 +633,13 @@ export default function App() {
             </div>
           )}
 
-          {filteredProducts.length > 0 && (
+          {totalCount > 0 && (
             <nav className="pagination-nav" aria-label="Catalog pagination">
               <button
                 type="button"
                 className="btn page-step-btn"
-                onClick={() => goToPage(currentPage - 1)}
-                disabled={currentPage <= 1}
+                onClick={() => goToPage(safePage - 1)}
+                disabled={safePage <= 1}
                 aria-label="Previous page"
               >
                 &lt;
@@ -377,10 +650,10 @@ export default function App() {
                   type="number"
                   min={1}
                   max={totalPages}
-                  value={pageInput}
+                  value={pageDraft ?? String(safePage)}
                   aria-label="Page number"
                   className="page-number-input"
-                  onChange={(e) => setPageInput(e.target.value)}
+                  onChange={(e) => setPageDraft(e.target.value)}
                   onBlur={commitPageInput}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {
@@ -395,8 +668,8 @@ export default function App() {
               <button
                 type="button"
                 className="btn page-step-btn"
-                onClick={() => goToPage(currentPage + 1)}
-                disabled={currentPage >= totalPages}
+                onClick={() => goToPage(safePage + 1)}
+                disabled={safePage >= totalPages}
                 aria-label="Next page"
               >
                 &gt;
@@ -404,14 +677,22 @@ export default function App() {
             </nav>
           )}
         </>
-      ) : (
+      ) : activeView === "cart" ? (
         <CartView
           items={cart}
           onBackToCatalog={() => setActiveView("catalog")}
           onOpenDetails={openDetailView}
           onUpdateQuantity={handleUpdateCartQuantity}
           onRemoveItem={handleRemoveCartItem}
-          onCompleteSimulatedOrder={handleCompleteSimulatedOrder}
+          onPlaceOrder={handlePlaceOrder}
+        />
+      ) : (
+        <OrdersView
+          orders={orders}
+          loading={ordersLoading}
+          error={ordersError}
+          onBackToCatalog={() => setActiveView("catalog")}
+          onRetry={() => void loadOrders()}
         />
       )}
 
@@ -426,7 +707,8 @@ export default function App() {
           <section className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="modal-top-bar">
               <span className="modal-meta">
-                Category: {selectedProduct.categoryName} · Seller: {selectedProduct.sellerName}
+                Category: {selectedProduct.categoryName} · Seller:{" "}
+                {selectedProduct.sellerName}
               </span>
               <button
                 type="button"
@@ -455,7 +737,9 @@ export default function App() {
                         alt={`${selectedProduct.title} view ${idx + 1}`}
                         onClick={() => setActiveGalleryUrl(imgUrl)}
                         className={`gallery-thumb ${
-                          activeGalleryUrl === imgUrl ? "gallery-thumb--active" : ""
+                          activeGalleryUrl === imgUrl
+                            ? "gallery-thumb--active"
+                            : ""
                         }`}
                       />
                     ))}
@@ -465,11 +749,17 @@ export default function App() {
 
               <div>
                 <h2 className="modal-title">{selectedProduct.title}</h2>
-                <p className="modal-price">${selectedProduct.priceUsd.toFixed(2)}</p>
-                <p className="modal-stock">Available stock: {selectedProduct.stockQuantity}</p>
+                <p className="modal-price">
+                  ${selectedProduct.priceUsd.toFixed(2)}
+                </p>
+                <p className="modal-stock">
+                  Available stock: {selectedProduct.stockQuantity}
+                </p>
 
                 <h3>Description</h3>
-                <p className="modal-description">{selectedProduct.description}</p>
+                <p className="modal-description">
+                  {selectedProduct.description}
+                </p>
 
                 <div className="modal-actions">
                   <button
@@ -478,14 +768,64 @@ export default function App() {
                     onClick={() => handleAddToCart(selectedProduct)}
                     disabled={selectedProduct.stockQuantity < 1}
                   >
-                    {selectedProduct.stockQuantity < 1 ? "Out of Stock" : "Add to Cart"}
+                    {selectedProduct.stockQuantity < 1
+                      ? "Out of Stock"
+                      : "Add to Cart"}
                   </button>
+
+                  {isOwnSelectedProduct && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => {
+                          setEditingProduct(selectedProduct);
+                          setIsProductModalOpen(true);
+                        }}
+                      >
+                        Edit Item
+                      </button>
+
+                      <button
+                        type="button"
+                        className="btn btn-danger-link"
+                        disabled={deletingId === selectedProduct.id}
+                        onClick={() => void handleDeleteProduct(selectedProduct)}
+                      >
+                        {deletingId === selectedProduct.id
+                          ? "Removing..."
+                          : "Remove Item"}
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
           </section>
         </div>
       )}
+
+      <AuthModal
+        isOpen={isAuthModalOpen}
+        onClose={() => {
+          setIsAuthModalOpen(false);
+          setPendingAction(null);
+        }}
+        onSuccess={handleAuthSuccess}
+      />
+
+      <ProductFormModal
+        key={editingProduct?.id ?? (isProductModalOpen ? "new" : "closed")}
+        isOpen={isProductModalOpen}
+        categories={categories}
+        editingProduct={editingProduct}
+        onClose={() => {
+          setIsProductModalOpen(false);
+          setEditingProduct(null);
+        }}
+        onSaved={handleProductSaved}
+        onAuthExpired={handleAuthExpired}
+      />
     </div>
   );
 }

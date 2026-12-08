@@ -26,6 +26,14 @@ export interface Product {
   createdAt: string;
 }
 
+export interface PagedProductsResponse {
+  items: Product[];
+  page: number;
+  pageSize: number;
+  totalCount: number;
+  totalPages: number;
+}
+
 export interface CreateProductPayload {
   title: string;
   description: string;
@@ -48,4 +56,24 @@ export interface CreateOrderPayload {
     productId: string;
     quantity: number;
   }[];
+}
+
+export interface OrderItem {
+  id: string;
+  productId: string;
+  productTitle: string;
+  mainImageUrl: string;
+  quantity: number;
+  unitPriceUsd: number;
+}
+
+export interface Order {
+  id: string;
+  buyerId: string;
+  totalUsd: number;
+  status: string;
+  paymentMethod: string;
+  shippingAddress: string;
+  createdAt: string;
+  items: OrderItem[];
 }

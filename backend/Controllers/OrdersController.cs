@@ -1,4 +1,7 @@
-﻿using Microsoft.AspNetCore.Mvc;
+﻿using System.IdentityModel.Tokens.Jwt;
+using System.Security.Claims;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using SimpleOnlineShop.Api.Data;
 using SimpleOnlineShop.Api.Models;
@@ -7,68 +10,112 @@ namespace SimpleOnlineShop.Api.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
+[Authorize]
 public class OrdersController(AppDbContext db) : ControllerBase
 {
-    [HttpGet("{id:guid}")]
-    public async Task<IActionResult> GetOrderById(Guid id, CancellationToken ct)
+    [HttpGet("my")]
+    public async Task<IActionResult> GetMyOrders(CancellationToken ct)
     {
-        var order = await db.Orders
+        if (!TryGetCurrentUserId(out var buyerId))
+        {
+            return Unauthorized();
+        }
+
+        var orders = await db.Orders
             .AsNoTracking()
-            .Include(o => o.OrderItems)
-            .ThenInclude(oi => oi.Product)
-            .Where(o => o.Id == id)
-            .Select(o => new
-            {
+            .Where(o => o.BuyerId == buyerId)
+            .OrderByDescending(o => o.CreatedAt)
+            .ThenByDescending(o => o.Id)
+            .Select(o => new OrderDto(
                 o.Id,
                 o.BuyerId,
                 o.TotalUsd,
                 o.Status,
                 o.PaymentMethod,
-                o.CryptoCurrency,
-                o.CryptoTxHash,
                 o.ShippingAddress,
-                Items = o.OrderItems.Select(oi => new
-                {
+                o.CreatedAt,
+                o.OrderItems.Select(oi => new OrderItemDto(
                     oi.Id,
                     oi.ProductId,
-                    ProductTitle = oi.Product != null ? oi.Product.Title : null,
+                    oi.Product != null ? oi.Product.Title : "Unavailable Product",
+                    oi.Product != null ? oi.Product.MainImageUrl : string.Empty,
                     oi.Quantity,
                     oi.UnitPriceUsd
-                })
-            })
+                )).ToList()))
+            .ToListAsync(ct);
+
+        return Ok(orders);
+    }
+
+    [HttpGet("{id:guid}")]
+    public async Task<IActionResult> GetOrderById(Guid id, CancellationToken ct)
+    {
+        if (!TryGetCurrentUserId(out var buyerId))
+        {
+            return Unauthorized();
+        }
+
+        var order = await db.Orders
+            .AsNoTracking()
+            .Where(o => o.Id == id && o.BuyerId == buyerId)
+            .Select(o => new OrderDto(
+                o.Id,
+                o.BuyerId,
+                o.TotalUsd,
+                o.Status,
+                o.PaymentMethod,
+                o.ShippingAddress,
+                o.CreatedAt,
+                o.OrderItems.Select(oi => new OrderItemDto(
+                    oi.Id,
+                    oi.ProductId,
+                    oi.Product != null ? oi.Product.Title : "Unavailable Product",
+                    oi.Product != null ? oi.Product.MainImageUrl : string.Empty,
+                    oi.Quantity,
+                    oi.UnitPriceUsd
+                )).ToList()))
             .FirstOrDefaultAsync(ct);
 
-        return order is null ? NotFound() : Ok(order);
+        return order is null ? NotFound(new { message = "Order not found." }) : Ok(order);
     }
 
     [HttpPost]
     public async Task<IActionResult> CreateOrder([FromBody] CreateOrderRequest request, CancellationToken ct)
     {
-        if (request.BuyerId == Guid.Empty)
-            return BadRequest("BuyerId is required.");
+        if (!TryGetCurrentUserId(out var buyerId))
+        {
+            return Unauthorized();
+        }
+
+        var buyerExists = await db.Users.AnyAsync(u => u.Id == buyerId, ct);
+        if (!buyerExists)
+        {
+            return Unauthorized(new { message = "Buyer account not found." });
+        }
 
         if (string.IsNullOrWhiteSpace(request.ShippingAddress))
-            return BadRequest("ShippingAddress is required.");
-
-        if (string.IsNullOrWhiteSpace(request.PaymentMethod))
-            return BadRequest("PaymentMethod is required.");
+        {
+            return BadRequest(new { message = "Shipping address is required." });
+        }
 
         if (request.Items is null || request.Items.Count == 0)
-            return BadRequest("At least one order item is required.");
+        {
+            return BadRequest(new { message = "Order must contain at least one item." });
+        }
+
+        if (request.Items.Any(i => i.ProductId == Guid.Empty))
+        {
+            return BadRequest(new { message = "Each order item must specify a valid ProductId." });
+        }
 
         if (request.Items.Any(i => i.Quantity <= 0))
-            return BadRequest("Each item quantity must be greater than 0.");
+        {
+            return BadRequest(new { message = "Each item quantity must be greater than zero." });
+        }
 
-        var buyerExists = await db.Users.AnyAsync(u => u.Id == request.BuyerId, ct);
-        if (!buyerExists)
-            return BadRequest($"Buyer user with Id {request.BuyerId} does not exist.");
-
-        var normalizedMethod = request.PaymentMethod.Trim().ToLowerInvariant();
-        if (normalizedMethod is not ("card" or "crypto"))
-            return BadRequest("PaymentMethod must be either 'card' or 'crypto'.");
-
-        if (normalizedMethod == "crypto" && string.IsNullOrWhiteSpace(request.CryptoCurrency))
-            return BadRequest("CryptoCurrency is required when PaymentMethod is 'crypto'.");
+        var normalizedMethod = string.IsNullOrWhiteSpace(request.PaymentMethod)
+            ? "Simulated"
+            : request.PaymentMethod.Trim();
 
         // Consolidate duplicate product IDs in the request
         var requestedQuantities = request.Items
@@ -80,27 +127,23 @@ public class OrdersController(AppDbContext db) : ControllerBase
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
 
         var products = await db.Products
-            .Where(p => productIds.Contains(p.Id))
+            .Where(p => productIds.Contains(p.Id) && p.IsActive)
             .ToListAsync(ct);
 
         if (products.Count != productIds.Count)
         {
             await transaction.RollbackAsync(ct);
-            var foundIds = products.Select(p => p.Id).ToHashSet();
-            var missingIds = productIds.Where(id => !foundIds.Contains(id));
-            return BadRequest($"Product(s) not found: {string.Join(", ", missingIds)}");
+            return BadRequest(new { message = "One or more products were not found." });
         }
 
         decimal totalUsd = 0m;
         var order = new Order
         {
-            BuyerId = request.BuyerId,
+            BuyerId = buyerId,
             ShippingAddress = request.ShippingAddress.Trim(),
             PaymentMethod = normalizedMethod,
-            CryptoCurrency = normalizedMethod == "crypto" ? request.CryptoCurrency!.Trim().ToUpperInvariant() : null,
-            CryptoTxHash = normalizedMethod == "crypto" && !string.IsNullOrWhiteSpace(request.CryptoTxHash)
-                ? request.CryptoTxHash.Trim()
-                : null,
+            CryptoCurrency = request.CryptoCurrency?.Trim(),
+            CryptoTxHash = request.CryptoTxHash?.Trim(),
             Status = "Confirmed"
         };
 
@@ -111,8 +154,10 @@ public class OrdersController(AppDbContext db) : ControllerBase
             if (product.StockQuantity < qty)
             {
                 await transaction.RollbackAsync(ct);
-                return BadRequest(
-                    $"Insufficient stock for '{product.Title}' (Id {product.Id}). Requested: {qty}, Available: {product.StockQuantity}.");
+                return BadRequest(new
+                {
+                    message = $"Insufficient stock for '{product.Title}'. Requested: {qty}, Available: {product.StockQuantity}."
+                });
             }
 
             product.StockQuantity -= qty;
@@ -133,37 +178,65 @@ public class OrdersController(AppDbContext db) : ControllerBase
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
 
-        return CreatedAtAction(nameof(GetOrderById), new { id = order.Id }, new
-        {
+        var productLookup = products.ToDictionary(p => p.Id);
+        var dto = new OrderDto(
             order.Id,
             order.BuyerId,
             order.TotalUsd,
             order.Status,
             order.PaymentMethod,
-            order.CryptoCurrency,
-            order.CryptoTxHash,
             order.ShippingAddress,
-            Items = order.OrderItems.Select(oi => new
+            order.CreatedAt,
+            order.OrderItems.Select(oi =>
             {
-                oi.Id,
-                oi.ProductId,
-                oi.Quantity,
-                oi.UnitPriceUsd
-            })
-        });
+                var product = productLookup[oi.ProductId];
+                return new OrderItemDto(
+                    oi.Id,
+                    oi.ProductId,
+                    product.Title,
+                    product.MainImageUrl,
+                    oi.Quantity,
+                    oi.UnitPriceUsd);
+            }).ToList());
+
+        return CreatedAtAction(nameof(GetOrderById), new { id = order.Id }, dto);
+    }
+
+    private bool TryGetCurrentUserId(out Guid userId)
+    {
+        var rawId = User.FindFirstValue(ClaimTypes.NameIdentifier)
+            ?? User.FindFirstValue(JwtRegisteredClaimNames.Sub);
+
+        return Guid.TryParse(rawId, out userId);
     }
 }
 
+public sealed record CreateOrderItemDto(Guid ProductId, int Quantity);
+
 public sealed record CreateOrderRequest(
-    Guid BuyerId,
     string ShippingAddress,
-    string PaymentMethod,
+    string? PaymentMethod,
     string? CryptoCurrency,
     string? CryptoTxHash,
-    List<CreateOrderItemRequest> Items
+    List<CreateOrderItemDto> Items
 );
 
-public sealed record CreateOrderItemRequest(
+public sealed record OrderItemDto(
+    Guid Id,
     Guid ProductId,
-    int Quantity
+    string ProductTitle,
+    string MainImageUrl,
+    int Quantity,
+    decimal UnitPriceUsd
+);
+
+public sealed record OrderDto(
+    Guid Id,
+    Guid BuyerId,
+    decimal TotalUsd,
+    string Status,
+    string PaymentMethod,
+    string ShippingAddress,
+    DateTime CreatedAt,
+    List<OrderItemDto> Items
 );
